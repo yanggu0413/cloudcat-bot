@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>選擇伺服器 - 雲喵控制台</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        body { background-color: #1e1f22; font-family: 'Segoe UI', sans-serif; color: white; overflow-x: hidden; }
+        
+        .blob { position: absolute; filter: blur(80px); z-index: -1; opacity: 0.3; animation: float 10s infinite alternate ease-in-out; pointer-events: none; }
+        .blob-1 { top: -10%; left: -5%; width: 400px; height: 400px; background: #5865F2; }
+        .blob-2 { bottom: -10%; right: -5%; width: 300px; height: 300px; background: #EB459E; }
+        @keyframes float { 0% { transform: translate(0, 0); } 100% { transform: translate(30px, 50px); } }
+
+        .glass-nav { background: rgba(30, 31, 34, 0.85); backdrop-filter: blur(12px); border-bottom: 1px solid rgba(255,255,255,0.05); }
+        
+        .server-card { 
+            background: rgba(43, 45, 49, 0.6); backdrop-filter: blur(8px); 
+            border: 1px solid rgba(255, 255, 255, 0.05); transition: all 0.3s cubic-bezier(0.16, 1, 0.3, 1); 
+        }
+        .server-card:hover { transform: translateY(-5px); border-color: rgba(88, 101, 242, 0.5); box-shadow: 0 10px 30px rgba(0,0,0,0.5); background: rgba(50, 53, 59, 0.8); }
+        
+        .no-icon { background: linear-gradient(135deg, #5865F2, #EB459E); display: flex; align-items: center; justify-content: center; font-weight: bold; font-size: 1.5rem; }
+    </style>
+</head>
+<body class="min-h-screen flex flex-col relative">
+    <div class="blob blob-1 rounded-full"></div>
+    <div class="blob blob-2 rounded-full"></div>
+
+    <nav class="glass-nav px-6 py-4 flex justify-between items-center shadow-md sticky top-0 z-50">
+        <div class="flex items-center space-x-3">
+            <span class="text-xl font-bold tracking-wider text-white">雲喵 <span class="text-transparent bg-clip-text bg-gradient-to-r from-blue-400 to-pink-500">控制面板</span></span>
+        </div>
+        <div class="flex items-center space-x-4">
+            <div id="user-profile" class="flex items-center bg-[#2b2d31] px-4 py-2 rounded-full border border-gray-700 shadow-inner hidden">
+                <img id="user-avatar" src="" class="w-8 h-8 rounded-full mr-3 shadow-md">
+                <span id="user-name" class="font-medium text-sm text-gray-200">讀取中...</span>
+            </div>
+            <a href="/logout" class="bg-red-500/20 hover:bg-red-500 text-red-400 hover:text-white px-4 py-2 rounded-lg text-sm transition-colors border border-red-500/30 font-bold">登出</a>
+        </div>
+    </nav>
+
+    <main class="flex-1 max-w-7xl w-full mx-auto p-6 sm:p-10 z-10">
+        <div class="mb-10 text-center sm:text-left">
+            <h1 class="text-4xl font-extrabold mb-3 text-white">選擇伺服器</h1>
+            <p class="text-gray-400">請選擇一個您擁有管理權限的伺服器以進入後台設定。</p>
+        </div>
+
+        <div id="loading" class="flex flex-col items-center justify-center py-20">
+            <div class="w-12 h-12 border-4 border-[#5865F2] border-t-transparent rounded-full animate-spin mb-4"></div>
+            <p class="text-gray-400 font-medium tracking-wide">正在載入伺服器列表...</p>
+        </div>
+
+        <div id="error" class="hidden bg-red-500/20 border border-red-500/50 text-red-200 p-6 rounded-xl text-center font-medium max-w-2xl mx-auto backdrop-blur"></div>
+
+        <div id="guilds-container" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">
+            </div>
+    </main>
+
+    <script>
+        // 載入使用者資訊
+        async function loadUser() {
+            try {
+                const res = await fetch('/api/user');
+                const user = await res.json();
+                document.getElementById('user-avatar').src = user.avatar;
+                document.getElementById('user-name').textContent = user.global_name || user.username;
+                document.getElementById('user-profile').classList.remove('hidden');
+            } catch (err) { console.error('無法讀取使用者:', err); }
+        }
+
+        // 載入伺服器列表
+        async function loadGuilds() {
+            try {
+                const response = await fetch('/api/guilds');
+                if (!response.ok) throw new Error('API 回應異常');
+                
+                const data = await response.json();
+                document.getElementById('loading').style.display = 'none';
+                const container = document.getElementById('guilds-container');
+                
+                // 防呆：如果是空陣列
+                if (!Array.isArray(data) || data.length === 0) {
+                    container.innerHTML = `
+                        <div class="col-span-full flex flex-col items-center justify-center py-20 bg-[#2b2d31]/50 rounded-2xl border border-white/5 backdrop-blur">
+                            <span class="text-5xl mb-4">👻</span>
+                            <h3 class="text-xl font-bold text-gray-300 mb-2">找不到任何伺服器</h3>
+                            <p class="text-gray-500">您似乎沒有任何具備「管理伺服器」權限的群組喔！</p>
+                        </div>
+                    `;
+                    return;
+                }
+                
+                data.forEach(guild => {
+                    const card = document.createElement('a');
+                    card.className = 'server-card rounded-2xl p-6 flex flex-col items-center justify-center text-center group cursor-pointer block';
+                    card.href = `/dashboard/${guild.id}`; // 保持原始的跳轉路徑
+                    
+                    const iconHTML = guild.icon 
+                        ? `<img src="${guild.icon}" class="w-20 h-20 rounded-full shadow-lg mb-4 object-cover border-4 border-[#1e1f22] group-hover:border-[#5865F2] transition-colors">`
+                        : `<div class="w-20 h-20 rounded-full shadow-lg mb-4 no-icon border-4 border-[#1e1f22] group-hover:border-[#5865F2] transition-colors">${guild.name.charAt(0)}</div>`;
+                    
+                    const botStatusHTML = guild.member_count > 0 
+                        ? `<span class="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-bold bg-green-500/20 text-green-400 border border-green-500/30 mt-3"><span class="w-2 h-2 mr-1.5 bg-green-500 rounded-full"></span> 雲喵已加入</span>`
+                        : `<span class="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-bold bg-gray-500/20 text-gray-400 border border-gray-500/30 mt-3"><span class="w-2 h-2 mr-1.5 bg-gray-400 rounded-full"></span> 點擊邀請</span>`;
+
+                    card.innerHTML = `
+                        ${iconHTML}
+                        <h2 class="text-lg font-bold text-gray-100 group-hover:text-white truncate w-full px-2">${guild.name}</h2>
+                        ${botStatusHTML}
+                    `;
+                    container.appendChild(card);
+                });
+                
+            } catch (error) {
+                document.getElementById('loading').style.display = 'none';
+                const errorDiv = document.getElementById('error');
+                errorDiv.classList.remove('hidden');
+                errorDiv.innerHTML = `⚠️ 載入伺服器列表時發生錯誤<br><span class="text-sm text-red-300 opacity-80">${error.message}</span>`;
+            }
+        }
+        
+        loadUser();
+        loadGuilds();
+    </script>
+</body>
+</html>
