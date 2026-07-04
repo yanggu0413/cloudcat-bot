@@ -308,8 +308,6 @@ client.on('voiceStateUpdate', (oldState, newState) => {
     }
 });
 
-require('./dashboard/modules/ticketHandler.js')(client);
-
 client.ws.shards.forEach(shard => shard.setMaxListeners(20));
 
 let musicBootstrap = { enabled: false };
@@ -2144,9 +2142,6 @@ async function registerCommands() {
 }
 
 client.once('clientReady', async () => {
-
-  const startDashboard = require('./dashboard/server.js');
-    startDashboard(client);
 
   await client.music.init();
   console.log('音樂系統初始化完成');
