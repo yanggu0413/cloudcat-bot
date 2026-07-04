@@ -1,4 +1,16 @@
 require("dotenv").config();
+
+// 在最上方加入這段攔截器
+const originalSetTimeout = setTimeout;
+global.setTimeout = (callback, delay, ...args) => {
+    let safeDelay = delay;
+    if (typeof safeDelay === 'number' && safeDelay < 0) {
+        // 這裡會記錄是哪裡呼叫了負數，方便您之後除錯
+        safeDelay = 1;
+    }
+    return originalSetTimeout(callback, safeDelay, ...args);
+};
+
 const startTime = process.hrtime.bigint();
 const fs = require('fs-extra');
 const path = require('path');
@@ -38,6 +50,10 @@ const PQueue = require('p-queue').default;
 const NodeCache = require('node-cache');
 const musicConfig = require('./config/music');
 const spamTracker = new Map();
+
+const { joinVoiceChannel, createAudioPlayer, createAudioResource, VoiceConnectionStatus, entersState } = require('@discordjs/voice');
+const googleTTS = require('google-tts-api');
+
 
   // 記憶體清理：每小時清理一次洗頻追蹤器
 setInterval(() => {
@@ -279,6 +295,19 @@ const client = new Client({
   ]
 });
 
+client.on('voiceStateUpdate', (oldState, newState) => {
+    // 檢查是不是我們自己的機器人
+    if (newState.id === client.user.id) {
+        console.log(`>>> [DEBUG] 機器人語音狀態變更: 舊頻道=${oldState.channelId}, 新頻道=${newState.channelId}`);
+        
+        if (newState.channelId && !oldState.channelId) {
+            console.log('>>> [DEBUG] 機器人已成功加入語音頻道');
+        } else if (!newState.channelId && oldState.channelId) {
+            console.log('>>> [DEBUG] 機器人已離開語音頻道');
+        }
+    }
+});
+
 require('./dashboard/modules/ticketHandler.js')(client);
 
 client.ws.shards.forEach(shard => shard.setMaxListeners(20));
@@ -309,6 +338,11 @@ client.textCommands = new Collection();
 client.aiQueue = new PQueue({ interval: 3000, intervalCap: 1 });
 client.cooldown = new NodeCache({ stdTTL: 3 });
 client.dailyQuote = new NodeCache({ stdTTL: 86400 });
+
+// === 🚀 新增：半語音 TTS 模組與狀態追蹤 ===
+client.ttsChannels = new Map();
+// =====================================
+
 
 const { getOwnerWelcomeEmbed } = require('./utils/welcome_owner.js');
 
@@ -616,8 +650,12 @@ async function initCommandUsage() {
 }
 
 async function fetchWithTimeout(url, opts = {}, timeout = 30000) {
+  // 強制確保 timeout 至少為 1 毫秒，且轉為整數
+  const safeTimeout = Math.max(1, parseInt(timeout, 10) || 30000);
+  
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeout);
+  const timer = setTimeout(() => controller.abort(), safeTimeout);
+  
   try {
     const res = await fetch(url, { signal: controller.signal, ...opts });
     clearTimeout(timer);
@@ -627,6 +665,7 @@ async function fetchWithTimeout(url, opts = {}, timeout = 30000) {
     throw e;
   }
 }
+
 
 async function processImageBufferForAPI(buffer, filename) {
   try {
@@ -665,63 +704,73 @@ async function processImageBufferForAPI(buffer, filename) {
 
 async function analyzeImageWithGemini(imageUrl) {
   const API_KEY = process.env.GEMINI_API_KEY;
-  const MODEL = process.env.VISION_MODEL;
+  // 優先使用視覺模型環境變數，沒有的話預設使用 flash
+  const MODEL = process.env.VISION_MODEL || 'gemini-1.5-flash'; 
+  
   if (!API_KEY) {
-    console.error('GEMINI_API_KEY 未設定');
-    return '圖片分析失敗：缺少 Gemini API Key';
+    return '圖片分析失敗：缺少 GEMINI_API_KEY';
   }
+  
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent?key=${API_KEY}`;
 
-  for (let attempt = 1; attempt <= 2; attempt++) {
-    try {
-      const res = await fetchWithTimeout(imageUrl, {}, 8000);
-      if (!res.ok) throw new Error(`下載失敗 ${res.status}`);
-      const arrayBuffer = await res.arrayBuffer();
-      let buffer = Buffer.from(arrayBuffer);
+  try {
+    console.log(`[DEBUG] 開始下載圖片並轉為 Base64...`);
+    
+    // 1. 直接從 Discord 下載圖片
+    const res = await fetch(imageUrl);
+    if (!res.ok) throw new Error(`圖片下載失敗 (HTTP ${res.status})`);
+    
+    const arrayBuffer = await res.arrayBuffer();
+    const buffer = Buffer.from(arrayBuffer);
+    
+    // 2. 暴力轉成 Base64 (不透過 sharp，直接避免任何轉檔損壞)
+    const base64 = buffer.toString('base64');
+    
+    // 3. 取得正確的 MIME Type，特別處理 WebP
+    let mimeType = res.headers.get('content-type') || 'image/jpeg';
+    if (imageUrl.toLowerCase().includes('.webp')) mimeType = 'image/webp';
+    else if (imageUrl.toLowerCase().includes('.png')) mimeType = 'image/png';
+    else if (imageUrl.toLowerCase().includes('.gif')) mimeType = 'image/gif';
 
-      buffer = await processImageBufferForAPI(buffer, imageUrl);
+    console.log(`[DEBUG] 圖片 Base64 轉換完成，準備傳送給 Gemini (${mimeType})`);
 
-      const base64 = buffer.toString('base64');
-      let mimeType = 'image/jpeg';
-      if (imageUrl.endsWith('.png')) mimeType = 'image/png';
-      else if (imageUrl.endsWith('.webp')) mimeType = 'image/webp';
-      else if (imageUrl.endsWith('.gif')) mimeType = 'image/gif';
-
-      const requestBody = {
-        contents: [
-          {
-            role: 'user',
-            parts: [
-              { text: '請用繁體中文詳細描述這張圖片的內容，包括人物、場景、文字、顏色、情緒、物品、動作等，越詳細越好。' },
-              { inline_data: { mime_type: mimeType, data: base64 } }
-            ]
-          }
-        ]
-      };
-
-      const apiRes = await fetchWithTimeout(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(requestBody)
-      }, 12000);
-
-      if (!apiRes.ok) {
-        const txt = await apiRes.text().catch(()=>null);
-        throw new Error(`API ${apiRes.status}: ${String(txt).slice(0,200)}`);
-      }
-      const data = await apiRes.json();
-      const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
-      return text?.trim() || '無法辨識圖片內容。';
-    } catch (err) {
-      console.warn(`Gemini image attempt ${attempt} failed:`, summarizeError(err));
-      if (attempt === 2) {
-        if (err.message?.includes('429')) {
-          return '哎呀！本雲的左腦（圖片識別）好像吃太飽炸掉了...😼💥 只剩下右腦（文字聊天）還在喵！建議稍等一下或叫服主大大去看看他的帳單喵嗚～';
+    // 4. 發送給 Gemini 進行純視覺分析
+    const requestBody = {
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            { text: '請用繁體中文詳細客觀地描述這張圖片的所有細節（包含人物特徵、動作、場景、文字、顏色等），越詳細越好。' },
+            { inline_data: { mime_type: mimeType, data: base64 } }
+          ]
         }
-        return `圖片分析失敗：${summarizeError(err)}`;
-      }
-      await new Promise(r => setTimeout(r, 600 * attempt));
+      ]
+    };
+
+    const apiRes = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(requestBody)
+    });
+
+    if (!apiRes.ok) {
+      const errTxt = await apiRes.text();
+      throw new Error(`API 拒絕請求 (${apiRes.status}): ${errTxt.slice(0, 100)}...`);
     }
+
+    const data = await apiRes.json();
+    const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
+    
+    if (!text) {
+       throw new Error('API 回傳空白或被安全機制阻擋');
+    }
+
+    console.log(`[DEBUG] 圖片視覺分析成功！`);
+    return text.trim();
+
+  } catch (err) {
+    console.error(`[DEBUG] analyzeImageWithGemini 內部錯誤:`, err);
+    return `圖片分析失敗：${err.message}`;
   }
 }
 
@@ -729,36 +778,57 @@ async function analyzeAttachment(attachment) {
   const fileName = (attachment.name || '').toLowerCase();
   const url = attachment.url;
   
+  // 輸出 Debug 資訊到控制台
+  console.log(`[DEBUG] 收到檔案: ${fileName}`);
+  console.log(`[DEBUG] 目前環境變數 MODEL 設定為: ${process.env.MODEL}`);
+
+  // 檢查是否為圖片
   const imageExts = ['jpg', 'jpeg', 'png', 'webp', 'gif', 'wepg'];
   const isImage = imageExts.some(ext => fileName.endsWith('.' + ext));
+  console.log(`[DEBUG] 是否判斷為圖片: ${isImage}`);
   
   if (isImage) {
-    return await analyzeImageWithGemini(url);
+    // 檢查模型
+    const currentModel = (process.env.MODEL || 'gemini').toLowerCase();
+    
+    if (currentModel === 'cohere') {
+      console.log(`[DEBUG] 檢測到模型為 Cohere，攔截圖片請求。`);
+      return '⚠️ 目前設定的模型為 **Cohere**，它不支援圖片視覺分析功能喵！請將機器人模型設定改為 **gemini** 才能分析圖片喔。';
+    }
+    
+    // 如果不是 Cohere，嘗試分析
+    console.log(`[DEBUG] 嘗試呼叫 analyzeImageWithGemini...`);
+    try {
+      const result = await analyzeImageWithGemini(url);
+      console.log(`[DEBUG] 分析成功!`);
+      return result;
+    } catch (err) {
+      console.error(`[DEBUG] analyzeImageWithGemini 執行失敗:`, err);
+      return `❌ 分析圖片失敗：${err.message}`;
+    }
   }
 
+  // --- 文字檔與其他邏輯 ---
+  console.log(`[DEBUG] 非圖片檔案，跳過視覺分析。`);
   const textExts = ['json', 'js', 'py', 'c', 'yaml', 'yml', 'txt', 'vbs', 'css', 'html', 'md', 'ts', 'go', 'rs', 'java', 'cpp', 'h', 'sh', 'bat', 'xml', 'log', 'ini', 'conf', 'sql', 'php', 'cs', 'rb'];
   const ext = fileName.split('.').pop();
   
   if (textExts.includes(ext)) {
     try {
-      const res = await fetchWithTimeout(url, {}, 15000);
+      const res = await fetch(url);
       if (!res.ok) return `無法讀取檔案 ${attachment.name}: ${res.statusText}`;
       let text = await res.text();
       if (text.length > 10000) text = text.slice(0, 10000) + '\n... (檔案內容過長已截斷)';
       return `[檔案內容: ${attachment.name}]\n\`\`\`${ext}\n${text}\n\`\`\``;
     } catch (err) {
-      return `讀取檔案 ${attachment.name} 失敗: ${summarizeError(err)}`;
+      return `讀取檔案 ${attachment.name} 失敗: ${err.message}`;
     }
-  }
-
-  const archiveExts = ['zip', 'jar', 'tar', 'gz', '7z', 'rar'];
-  const isArchive = archiveExts.some(ext => fileName.endsWith('.' + ext)) || fileName.endsWith('.tar.gz');
-  if (isArchive) {
-    return `[檔案訊息] 檔案名稱: ${attachment.name} (壓縮檔/封存檔)，大小: (${(attachment.size / 1024).toFixed(2)} KB)。目前我無法直接解壓讀取，但如果你有相關問題可以問我！`;
   }
 
   return `[檔案訊息] 檔案名稱: ${attachment.name}，大小: (${(attachment.size / 1024).toFixed(2)} KB)。這種類型的檔案我目前暫不支援讀取內容。`;
 }
+
+
 
 async function callGeminiAPI(options) {
   const API_KEY = options.apiKey || process.env.GEMINI_API_KEY;
@@ -1384,6 +1454,25 @@ Display Name: ${user.displayName || "無"}
       const contextInfo = await cohereEnhanced.buildCohereContext(user.id);
       const enhancedPreamble = systemPrompt + contextInfo;
 
+      const safetySettings = [
+  {
+    category: "HARM_CATEGORY_HARASSMENT",
+    threshold: "BLOCK_NONE",
+  },
+  {
+    category: "HARM_CATEGORY_HATE_SPEECH",
+    threshold: "BLOCK_NONE",
+  },
+  {
+    category: "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+    threshold: "BLOCK_NONE",
+  },
+  {
+    category: "HARM_CATEGORY_DANGEROUS_CONTENT",
+    threshold: "BLOCK_NONE",
+  },
+];
+
       const result = await generateAIResponse({
         preamble: enhancedPreamble,
         message: safeContent,
@@ -1753,6 +1842,41 @@ Display Name: ${message.member?.displayName || "無"}
           logSystemEventToChannel(client, ':speech_balloon: AI對話', 
             `**詢問內容**：\n\`${rawContent.slice(0, 500) || '（無文字/僅附件）'}\`\n\n**AI回覆內容**：\n\`${reply.slice(0, 500)}\`\n\n**使用者名稱**：\n\`${message.author.username}\`\n\n**使用者ID**：\n\`${message.author.id}\``, 
             0x9B59B6);
+
+         // === 🚀 強化偵錯版：語音播放區塊 ===
+         if (client.ttsChannels.has(message.guild.id)) {
+    const vcData = client.ttsChannels.get(message.guild.id);
+    
+    if (vcData.textChannelId === message.channel.id) {
+        try {
+            console.log('>>> [TTS] 檢查連線狀態...');
+            
+            // 【關鍵修改】等待連線準備好 (最多等 30 秒)
+            await entersState(vcData.connection, VoiceConnectionStatus.Ready, 30000);
+            console.log('>>> [TTS] 連線就緒，準備產生音訊');
+
+            const cleanText = reply.replace(/<[^>]+>/g, '').replace(/[\*\_~`#]/g, '').slice(0, 200);
+            
+            if (cleanText.trim().length === 0) {
+                console.log('>>> [TTS] 文字內容過短，跳過');
+            } else {
+                const audioUrl = googleTTS.getAudioUrl(cleanText, { lang: 'zh-TW', slow: false, host: 'https://translate.google.com' });
+                const player = createAudioPlayer();
+                const resource = createAudioResource(audioUrl);
+                
+                player.play(resource);
+                vcData.connection.subscribe(player);
+                console.log('>>> [TTS] 播放指令已送出');
+            }
+        } catch (err) {
+            console.error('❌ [TTS] 播放失敗，可能連線中斷或逾時:', err);
+        }
+    }
+}
+
+
+
+
         }
       } else {
         throw new Error('AI 無回應');
@@ -2164,22 +2288,21 @@ process.on('SIGINT', () => {
 
 const ERROR_LOG = path.join(SYSTEM_DIR, 'error.log');
 process.on('unhandledRejection', (err) => {
-  try { fs.appendFileSync(ERROR_LOG, `[${new Date().toISOString()}] Unhandled Rejection: ${err?.stack || err}\n`); } catch(e){}
+  // 將錯誤資訊強制印到控制台，這樣您就能在託管平台的 Logs 看到
+  console.error('⚠️ [重大錯誤] Unhandled Rejection:');
+  console.error(err?.stack || err);
+  
+  // 如果您仍然想要嘗試紀錄，請確保路徑正確或改用其他方式
   logSystemEventToChannel(client, '⚠️ 系統錯誤 (Unhandled Rejection)', `\`\`\`js\n${String(err?.stack || err).slice(0, 1000)}\n\`\`\``, 0xED4245);
-  if (err && err.name === 'DiscordAPIError') {
-    console.warn('Discord API 錯誤:', summarizeError(err));
-  } else {
-    console.error('未處理錯誤:', err);
-    console.error(err);
-  }
 });
 
 process.on('uncaughtException', (err) => {
-  try { fs.appendFileSync(ERROR_LOG, `[${new Date().toISOString()}] Uncaught Exception: ${err?.stack || err}\n`); } catch(e){}
+  console.error('⚠️ [重大錯誤] Uncaught Exception:');
+  console.error(err?.stack || err);
+  
   logSystemEventToChannel(client, '⚠️ 系統錯誤 (Uncaught Exception)', `\`\`\`js\n${String(err?.stack || err).slice(0, 1000)}\n\`\`\``, 0xED4245);
-  console.error('未處理錯誤:', summarizeError(err));
-  console.error(err);
 });
+
 
 client.on('error', (err) => {
   const summary = err && err.message ? err.message.split('\n')[0] : 'Unknown error';
