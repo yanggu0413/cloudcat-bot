@@ -49,7 +49,6 @@ async function checkAndUpdate() {
 
             let packageChanged = false;
             try {
-                // 測試 HEAD 是否存在
                 execSync('git rev-parse HEAD', { stdio: 'ignore' });
                 const diffOutput = execSync('git diff --name-only HEAD origin/main').toString().trim();
                 const changedFiles = diffOutput ? diffOutput.split('\n') : [];
@@ -66,7 +65,7 @@ async function checkAndUpdate() {
                 }
             } catch (e) {
                 console.log('📦 正在進行首次全面同步 (強制覆蓋本地檔案)...');
-                packageChanged = true; // 首次同步強制安裝模組確保安全
+                packageChanged = true; 
             }
 
             // 💥 終極殺招：放棄本地所有修改，強制與遠端完全一致！
