@@ -1,4 +1,3 @@
-// 檔案路徑：modules/localMemory.js
 const Database = require('better-sqlite3');
 const { GoogleGenAI, Type } = require('@google/genai');
 const path = require('path');
@@ -6,160 +5,108 @@ const fs = require('fs');
 require('dotenv').config();
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+const db = new Database(path.join(__dirname, '../data/memory.db'));
 
-// 確保資料夾存在
-const dataDir = path.join(__dirname, '../data');
-if (!fs.existsSync(dataDir)) {
-    fs.mkdirSync(dataDir, { recursive: true });
-}
-
-// 初始化 SQLite 資料庫
-const db = new Database(path.join(dataDir, 'memory.db'));
-
-// 建立圖形記憶所需的兩張表：Entities (實體) 與 Relations (關係)
+// 初始化資料表：加入了 metadata 以利於後續的「遺忘機制」管理
 db.exec(`
     CREATE TABLE IF NOT EXISTS Entities (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
-        user_id TEXT NOT NULL,
-        name TEXT NOT NULL,
-        type TEXT NOT NULL,
-        last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        UNIQUE(user_id, name) -- 確保同一個使用者的同一個實體不會重複建立
+        user_id TEXT,
+        name TEXT,
+        type TEXT,
+        last_accessed DATETIME DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(user_id, name)
     );
-
     CREATE TABLE IF NOT EXISTS Relations (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
-        user_id TEXT NOT NULL,
-        source_id INTEGER NOT NULL,
-        target_id INTEGER NOT NULL,
-        relation_type TEXT NOT NULL,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        UNIQUE(user_id, source_id, target_id, relation_type),
+        user_id TEXT,
+        guild_id TEXT,
+        source_id INTEGER,
+        relation_type TEXT,
+        target_id INTEGER,
+        weight INTEGER DEFAULT 1,
+        last_updated DATETIME DEFAULT CURRENT_TIMESTAMP,
         FOREIGN KEY(source_id) REFERENCES Entities(id),
         FOREIGN KEY(target_id) REFERENCES Entities(id)
     );
 `);
 
-// 預備的 SQL 語句 (Prepared Statements，提升效能並防範 SQL Injection)
-const insertEntity = db.prepare(`
-    INSERT INTO Entities (user_id, name, type) 
-    VALUES (?, ?, ?) 
-    ON CONFLICT(user_id, name) 
-    DO UPDATE SET last_seen = CURRENT_TIMESTAMP
-    RETURNING id;
-`);
+// 準備 SQL
+const insertEntity = db.prepare(`INSERT OR IGNORE INTO Entities (user_id, name, type) VALUES (?, ?, ?) RETURNING id;`);
+const getEntity = db.prepare(`SELECT id FROM Entities WHERE user_id = ? AND name = ?`);
+const insertRelation = db.prepare(`INSERT INTO Relations (user_id, guild_id, source_id, target_id, relation_type, weight) VALUES (?, ?, ?, ?, ?, 1)`);
 
-const insertRelation = db.prepare(`
-    INSERT INTO Relations (user_id, source_id, target_id, relation_type) 
-    VALUES (?, ?, ?, ?)
-    ON CONFLICT(user_id, source_id, target_id, relation_type) DO NOTHING;
-`);
+// --- 核心功能 ---
 
-// 核心功能一：使用 Gemini 提取三元組記憶 (跟之前一樣)
-async function extractMemoryTriplets(userMessage) {
-    const prompt = `
-    你是一個記憶提取系統。請分析使用者的輸入，提取出其中的關鍵實體（Entities）以及它們之間的關係（Relations）。
-    只提取明確的事實，忽略無意義的發語詞。
-    
-    範例輸入："我明天要跟女朋友小美去吃拉麵"
-    你應該提取出：
-    1. (使用者) -[擁有女朋友]-> (小美)
-    2. (使用者) -[計畫行程]-> (吃拉麵)
-    3. (吃拉麵) -[時間]-> (明天)
-    `;
-
+// 1. 智慧關鍵詞提取器 (AI 生成關鍵字)
+async function getRelevantKeywords(input) {
     try {
         const response = await ai.models.generateContent({
             model: 'gemini-3.1-flash-lite',
-            contents: `使用者說："${userMessage}"`,
-            config: {
-                systemInstruction: prompt,
-                responseMimeType: 'application/json',
-                responseSchema: {
-                    type: Type.ARRAY,
-                    description: '提取出的三元組記憶列表',
-                    items: {
-                        type: Type.OBJECT,
-                        properties: {
-                            source: { type: Type.STRING },
-                            sourceType: { type: Type.STRING },
-                            relationship: { type: Type.STRING },
-                            target: { type: Type.STRING },
-                            targetType: { type: Type.STRING }
-                        },
-                        required: ['source', 'sourceType', 'relationship', 'target', 'targetType'],
-                    },
-                },
-            },
+            contents: `從這句話中提取 3 個核心關鍵詞 (Entities)，只回傳 JSON 陣列："${input}"`,
+            config: { responseMimeType: 'application/json' }
         });
         return JSON.parse(response.text);
-    } catch (error) {
-        console.error('提取記憶失敗:', error);
-        return [];
-    }
+    } catch { return []; }
 }
 
-// 核心功能二：將提取出的三元組存入 SQLite
-function saveTripletsToLocalDB(userId, triplets) {
-    // 使用 Transaction 確保資料一致性
-    const insertTransaction = db.transaction((userId, triplets) => {
-        let addedCount = 0;
-        for (const t of triplets) {
-            // 1. 寫入或更新 Source 實體，取得 ID
-            const sourceInfo = insertEntity.get(userId, t.source, t.sourceType);
-            
-            // 2. 寫入或更新 Target 實體，取得 ID
-            const targetInfo = insertEntity.get(userId, t.target, t.targetType);
-            
-            // 3. 建立兩者之間的關係
-            const relInfo = insertRelation.run(userId, sourceInfo.id, targetInfo.id, t.relationship);
-            
-            if (relInfo.changes > 0) addedCount++;
-        }
-        return addedCount;
-    });
+// 2. 聯想式擷取 (結合關鍵字與核心記憶)
+async function getMemoryContext(userId, input) {
+    const keywords = await getRelevantKeywords(input);
+    if (keywords.length === 0) return getGlobalImportantMemories(userId);
 
-    try {
-        const count = insertTransaction(userId, triplets);
-        console.log(`[記憶系統] 成功為使用者 ${userId} 寫入了 ${count} 條新關係。`);
-    } catch (error) {
-        console.error('[記憶系統] 寫入資料庫時發生錯誤:', error);
-    }
-}
+    let sql = `SELECT DISTINCT e1.name as s, r.relation_type as r, e2.name as t FROM Relations r 
+               JOIN Entities e1 ON r.source_id = e1.id JOIN Entities e2 ON r.target_id = e2.id 
+               WHERE r.user_id = ? AND (`;
+    sql += keywords.map(() => 'e1.name LIKE ? OR e2.name LIKE ?').join(' OR ');
+    sql += ') ORDER BY r.weight DESC, r.last_updated DESC LIMIT 10';
 
-// 新增在 localMemory.js 中
-function getRelevantMemories(userId, keywords) {
-    // 這裡會撈出所有跟關鍵字有關聯的記憶節點
-    const query = `
-        SELECT DISTINCT e2.name, r.relation_type, e1.name as source_name
-        FROM Relations r
-        JOIN Entities e1 ON r.source_id = e1.id
-        JOIN Entities e2 ON r.target_id = e2.id
-        WHERE r.user_id = ? AND (e1.name IN (${keywords.map(() => '?').join(',')}) OR e2.name IN (${keywords.map(() => '?').join(',')}))
-    `;
-    const stmt = db.prepare(query);
-    return stmt.all(userId, ...keywords, ...keywords);
-}
-
-// 加入到 modules/localMemory.js
-function getMemoryContext(userId, input) {
-    // 這裡我們簡單一點：先撈出該使用者所有的記憶 (未來可以加 AI 關鍵字比對)
-    const stmt = db.prepare(`
-        SELECT e1.name as s, r.relation_type as r, e2.name as t 
-        FROM Relations r
-        JOIN Entities e1 ON r.source_id = e1.id
-        JOIN Entities e2 ON r.target_id = e2.id
-        WHERE r.user_id = ?
-        LIMIT 10
-    `);
-    const memories = stmt.all(userId);
-    if (memories.length === 0) return "";
+    const params = [userId, ...keywords.flatMap(k => [`%${k}%`, `%${k}%`])];
+    const memories = db.prepare(sql).all(...params);
     
-    return "背景記憶知識點: " + memories.map(m => `${m.s} ${m.r} ${m.t}`).join("; ") + "。請根據這些事實回答。";
+    return memories.length > 0 ? "相關記憶: " + memories.map(m => `${m.s} ${m.r} ${m.t}`).join("; ") : getGlobalImportantMemories(userId);
 }
 
-module.exports = {
-    extractMemoryTriplets,
-    saveTripletsToLocalDB,  
-    getMemoryContext
-};
+function getGlobalImportantMemories(userId) {
+    const memories = db.prepare(`SELECT e1.name as s, r.relation_type as r, e2.name as t FROM Relations r 
+        JOIN Entities e1 ON r.source_id = e1.id JOIN Entities e2 ON r.target_id = e2.id 
+        WHERE r.user_id = ? ORDER BY r.weight DESC LIMIT 5`).all(userId);
+    return memories.length > 0 ? "核心記憶: " + memories.map(m => `${m.s} ${m.r} ${m.t}`).join("; ") : "";
+}
+
+// 3. 記憶提取與衝突檢測 (System Instruction)
+async function extractMemoryTriplets(text) {
+    const prompt = `你是一個記憶管理員。分析輸入，若有新事實則標記 action 為 "INSERT"，若與背景矛盾則標記 "UPDATE" 或 "DELETE"。回傳 JSON 陣列。`;
+    const response = await ai.models.generateContent({
+        model: 'gemini-3.1-flash-lite',
+        contents: text,
+        config: { systemInstruction: prompt, responseMimeType: 'application/json' }
+    });
+    return JSON.parse(response.text);
+}
+
+// 4. 記憶執行器 (整合所有動作)
+function saveTripletsToLocalDB(userId, guildId, triplets) {
+    const tx = db.transaction((userId, guildId, triplets) => {
+        for (const t of triplets) {
+            if (t.action === 'DELETE' || t.action === 'UPDATE') {
+                db.prepare(`DELETE FROM Relations WHERE user_id = ? AND relation_type = ?`).run(userId, t.oldRelationship || t.relationship);
+            }
+            if (t.action === 'INSERT' || t.action === 'UPDATE') {
+                let src = getEntity.get(userId, t.source) || insertEntity.run(userId, t.source, t.sourceType);
+                let tgt = getEntity.get(userId, t.target) || insertEntity.run(userId, t.target, t.targetType);
+                insertRelation.run(userId, guildId, src.id || src.lastInsertRowid, tgt.id || tgt.lastInsertRowid, t.relationship, 1);
+            }
+        }
+    });
+    tx(userId, guildId, triplets);
+}
+
+// 5. 第四階段：自動化代謝 (遺忘機制) - 你可以在 bot.js 啟動時定期呼叫
+function runGarbageCollection() {
+    // 刪除 30 天未更新且權重低的記憶
+    db.prepare(`DELETE FROM Relations WHERE last_updated < date('now', '-30 days') AND weight < 2`).run();
+    console.log("[記憶系統] 已自動清理過期與低權重記憶。");
+}
+
+module.exports = { extractMemoryTriplets, saveTripletsToLocalDB, getMemoryContext, runGarbageCollection };

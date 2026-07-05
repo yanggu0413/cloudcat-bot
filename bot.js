@@ -1564,11 +1564,25 @@ client.on('messageCreate', async message => {
     if (message.author?.bot) return;
 
     // 1. 提取並存入長期記憶 (異步執行，不影響機器人速度)
-    extractMemoryTriplets(message.content).then(triplets => {
-        if (triplets.length > 0) {
-            saveTripletsToLocalDB(message.author.id, triplets);
-        }
-    }).catch(console.error);
+    // 修改為 async 函數內執行，這樣才能順利取得並傳遞 context
+try {
+    const userMessage = message.content;
+    const userId = message.author.id;
+    const guildId = message.guild ? message.guild.id : null;
+
+    // 1. 取得舊記憶 (讓 AI 知道你以前說過什麼)
+    const context = await getMemoryContext(userId, userMessage);
+    
+    // 2. 併入內容傳給 AI (加上 context，AI 就會啟動衝突判斷邏輯)
+    const triplets = await extractMemoryTriplets(`${userMessage} \n\n 參考背景記憶: ${context}`);
+
+    // 3. 處理更新/插入
+    if (triplets && triplets.length > 0) {
+        saveTripletsToLocalDB(userId, guildId, triplets);
+    }
+} catch (err) {
+    console.error("記憶系統處理失敗:", err);
+}
 
     // 🚀 聊天增加額度 (每句話隨機加 0.5~2 點)
     if (message.guild && !message.content.startsWith(process.env.PREFIX || '>')) {
