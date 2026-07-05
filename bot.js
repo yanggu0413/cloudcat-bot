@@ -54,6 +54,8 @@ const spamTracker = new Map();
 const { joinVoiceChannel, createAudioPlayer, createAudioResource, VoiceConnectionStatus, entersState } = require('@discordjs/voice');
 const googleTTS = require('google-tts-api');
 
+// 在 bot.js 最上方
+const { getMemoryContext, extractMemoryTriplets, saveTripletsToLocalDB } = require('./modules/localMemory');
 
   // 記憶體清理：每小時清理一次洗頻追蹤器
 setInterval(() => {
@@ -1209,26 +1211,40 @@ ${customConfig.asSystem
 {"action":"final","response":"最終要給使用者的文字"}
 `;
 
+    // === ✅ 正確的記憶注入邏輯 ===
     let lastModelText = '';
     let usedProvider = 'AI';
+    
     try {
+      // 1. 取得該使用者的長期記憶背景 (這裡必須用 user.id，不能用 message.author.id)
+      const { getMemoryContext } = require('./modules/localMemory');
+      const memoryContext = getMemoryContext(user.id, userMessage);
+      
+      // 2. 將長期記憶縫合進系統提示詞中
+      const enhancedPreamble = `${preamble}\n\n[長期記憶背景]: ${memoryContext}`;
+
+      // 3. 呼叫底層模型，使用增強後的 preamble
       const result = await generateAIResponse({
-        preamble,
-        message: userMessage,
-        chatHistory: memory.slice(0, -1),
-        temperature: 0.6,
-        maxTokens: 4096,
-        top_p: 0.9,
-        forceModel: customConfig.forceModel,
-        apiKey: customConfig.apiKey,
-        safetySettings: customConfig.safetySettings
+          preamble: enhancedPreamble, 
+          message: userMessage,
+          chatHistory: memory.slice(0, -1),
+          temperature: 0.6,
+          maxTokens: 4096,
+          top_p: 0.9,
+          forceModel: customConfig.forceModel,
+          apiKey: customConfig.apiKey,
+          safetySettings: customConfig.safetySettings
       });
+      
+      // 4. 記錄模型回傳的結果，交給下方的 Agent 邏輯繼續處理
       lastModelText = result.text;
       usedProvider = result.provider;
+
     } catch (err) {
       console.warn('AI 代理工具呼叫失敗:', summarizeError(err));
       return null;
     }
+    // ==========================================
 
     let logPrefix = `[${usedProvider}]`;
     if (toolOutputs.length > 0) logPrefix += '[SEARCH]';
@@ -1546,6 +1562,13 @@ client.sendChunksSequentially = sendChunksSequentially;
 client.on('messageCreate', async message => {
   try {
     if (message.author?.bot) return;
+
+    // 1. 提取並存入長期記憶 (異步執行，不影響機器人速度)
+    extractMemoryTriplets(message.content).then(triplets => {
+        if (triplets.length > 0) {
+            saveTripletsToLocalDB(message.author.id, triplets);
+        }
+    }).catch(console.error);
 
     // 🚀 聊天增加額度 (每句話隨機加 0.5~2 點)
     if (message.guild && !message.content.startsWith(process.env.PREFIX || '>')) {

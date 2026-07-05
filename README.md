@@ -35,7 +35,7 @@
 ## 🚀 安裝方法
 1. **下載專案**
 ```
-git clone URL
+git clone https://github.com/kairo0916/cloudcat-bot.git
 cd bot
 ```
 
@@ -131,6 +131,14 @@ DATABASE_ENABLE=false
 - 本地測試
 - 第一次部署
 - 無資料庫
+
+## 🤔 提醒事項
+1. 請將專案目錄裡的 commands/slash/tools.js 開頭的：
+```
+const MC_SERVER_HOST = 'SERVERID'; // ex. hypixel.net
+const MC_SERVER_PORT = PORT; // 25565
+```
+即可監測你的MC伺服器！
 
 ## 🔐 安全事項
 1. **勿將.env裡的任何內容進行公開**（很危險）
