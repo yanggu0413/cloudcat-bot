@@ -1,17 +1,6 @@
 const fs = require('fs-extra');
 const path = require('path');
-const { loadDocument, saveDocument } = require('./mongodb.js');
-
-async function loadPlayerData() {
-    const doc = await loadDocument('rpg_data', 'rpg_players');
-    return doc || {};
-}
-
-async function savePlayerData(data) {
-    const toSave = { ...data };
-    delete toSave._id;
-    await saveDocument('rpg_data', 'rpg_players', toSave);
-}
+const gameData = require('./gameData.js');
 
 const monsters = [
     { name: '史萊姆', hp: 20, atk: 3, exp: 10, gold: 5 },
@@ -76,30 +65,48 @@ const ALL_ITEMS = {};
 MATERIALS.forEach(item => ALL_ITEMS[item.name] = item.price);
 CONSUMABLES.forEach(item => ALL_ITEMS[item.name] = item.price);
 
+async function getPlayer(userId) {
+    const userData = await gameData.getOrCreateUserData(userId);
+    if (!userData || !userData.rpg) return null;
+    const p = userData.rpg;
+    if (p.stamina === undefined) p.stamina = 100;
+    if (p.maxStamina === undefined) p.maxStamina = 100;
+    if (!p.inventory) p.inventory = {};
+    if (!p.job) p.job = '戰士';
+    if (!p.weapon) p.weapon = '新手冒險者';
+    if (!p.armor) p.armor = '平民布衣';
+    if (!p.ring) p.ring = '無';
+    if (p.forgeLevel === undefined) p.forgeLevel = 0;
+    
+    // 金幣與全局 /經濟 餘額合併
+    p.gold = userData.coins || 0;
+    return p;
+}
+
+async function savePlayer(userId, p) {
+    const userData = await gameData.getOrCreateUserData(userId);
+    if (!userData) return;
+    
+    // 將金幣同步回全局
+    userData.coins = p.gold;
+    // 儲存 RPG 資料
+    userData.rpg = p;
+    await gameData.saveUserData(userId, userData);
+}
+
 module.exports = {
     weapons,
     PROFESSIONS,
     CONSUMABLES,
     MATERIALS,
     ALL_ITEMS,
-    async getPlayer(userId) {
-        const data = await loadPlayerData();
-        const p = data[userId];
-        if (!p) return null;
-        if (p.stamina === undefined) p.stamina = 100;
-        if (p.maxStamina === undefined) p.maxStamina = 100;
-        if (!p.inventory) p.inventory = {};
-        if (!p.job) p.job = '戰士';
-        if (!p.weapon) p.weapon = '新手冒險者';
-        if (!p.armor) p.armor = '平民布衣';
-        if (!p.ring) p.ring = '無';
-        if (p.forgeLevel === undefined) p.forgeLevel = 0;
-        return p;
-    },
+    monsters,
+    getPlayer,
+    savePlayer,
+    
     async createPlayer(userId, jobName) {
-        const data = await loadPlayerData();
         const job = PROFESSIONS[jobName] || PROFESSIONS['戰士'];
-        data[userId] = {
+        const p = {
             job: jobName,
             level: 1,
             hp: job.hp,
@@ -109,7 +116,7 @@ module.exports = {
             atk: job.atk,
             exp: 0,
             nextLevel: 100,
-            gold: 0,
+            gold: 1000, // 初始給予 1000 金幣
             weapon: '新手冒險者',
             armor: '平民布衣',
             ring: '無',
@@ -117,12 +124,12 @@ module.exports = {
             inventory: {},
             lastWork: 0
         };
-        await savePlayerData(data);
-        return data[userId];
+        await savePlayer(userId, p);
+        return p;
     },
+    
     async changeJob(userId, newJobName) {
-        const data = await loadPlayerData();
-        const p = data[userId];
+        const p = await getPlayer(userId);
         const job = PROFESSIONS[newJobName];
         if (!p || !job) return false;
         
@@ -131,15 +138,15 @@ module.exports = {
         p.atk = job.atk + (p.level * 2);
         p.hp = p.maxHp;
         p.stamina = p.maxStamina;
-        await savePlayerData(data);
+        await savePlayer(userId, p);
         return true;
     },
+    
     async hunt(userId) {
-        const data = await loadPlayerData();
-        const p = data[userId];
-        if (!p) return { error: '請先使用 `$rpg create` 創建角色！' };
-        if (p.stamina < 20) return { error: '體力不足 (需 20 點)！請休息或使用 `$rpg heal`。' };
-        if (p.hp <= 0) return { error: '體力不足，請先休息或治療！' };
+        const p = await getPlayer(userId);
+        if (!p) return { error: '請先創建角色！' };
+        if (p.stamina < 20) return { error: '體力不足 (需 20 點)！請休息或進行治療。' };
+        if (p.hp <= 0) return { error: '生命值不足，請先休息或治療！' };
 
         p.stamina -= 20;
         const eventRand = Math.random();
@@ -148,18 +155,18 @@ module.exports = {
             if (typeRand < 0.4) {
                 const trapDmg = 10 + Math.floor(Math.random() * 15);
                 p.hp = Math.max(0, p.hp - trapDmg);
-                await savePlayerData(data);
+                await savePlayer(userId, p);
                 return { event: true, type: 'TRAP', message: `🕸️ 你不小心踩到了古代陷阱，失去了 ${trapDmg} 點生命值！`, player: p };
             } else if (typeRand < 0.7) {
                 const foundGold = 20 + Math.floor(Math.random() * 40);
                 p.gold += foundGold;
-                await savePlayerData(data);
+                await savePlayer(userId, p);
                 return { event: true, type: 'TREASURE', message: `💰 你在草叢中發現了一個被遺忘的錢包，獲得了 ${foundGold} 枚金幣！`, player: p };
             } else {
                 if (p.gold >= 50) {
                     p.gold -= 50;
                     p.atk += 3;
-                    await savePlayerData(data);
+                    await savePlayer(userId, p);
                     return { event: true, type: 'MERCHANT', message: `🧪 你遇到了一位流浪商人。你支付了 50 金幣購買神秘藥水，攻擊力永久提升了 3 點！`, player: p };
                 } else {
                     return { event: true, type: 'MERCHANT', message: `👤 你遇到了一位商人，但他看你口袋空空，嘲笑了你一聲就離開了。`, player: p };
@@ -191,25 +198,27 @@ module.exports = {
                 p.atk += 5;
                 levelUp = true;
             }
-            await savePlayerData(data);
+            await savePlayer(userId, p);
             return { win: true, monster: m, damage: m.hp, taken: p.hp - p_hp, levelUp, player: p };
         } else {
-            await savePlayerData(data);
+            await savePlayer(userId, p);
             return { win: false, monster: m, player: p };
         }
     },
+    
     async heal(userId, cost, amount) {
-        const data = await loadPlayerData();
-        if (data[userId]) {
-            const p = data[userId];
+        const p = await getPlayer(userId);
+        if (p) {
+            // 扣除金幣
+            p.gold = Math.max(0, p.gold - cost);
             p.hp = Math.min(p.maxHp, p.hp + amount);
-            p.stamina = Math.min(p.maxStamina, p.stamina + amount / 2);
-            await savePlayerData(data);
+            p.stamina = Math.min(p.maxStamina, p.stamina + Math.floor(amount / 2));
+            await savePlayer(userId, p);
         }
     },
+    
     async buyWeapon(userId, weaponId) {
-        const data = await loadPlayerData();
-        const p = data[userId];
+        const p = await getPlayer(userId);
         const w = weapons.find(item => item.id === weaponId);
         
         if (!p) return { error: '請先創建角色！' };
@@ -219,13 +228,13 @@ module.exports = {
         p.gold -= w.price;
         p.atk += w.atk;
         p.weapon = w.name;
-        await savePlayerData(data);
+        await savePlayer(userId, p);
         return { success: true, weapon: w, player: p };
     },
+    
     async give(fromUserId, toUserId, itemName, amount) {
-        const data = await loadPlayerData();
-        const p1 = data[fromUserId];
-        const p2 = data[toUserId];
+        const p1 = await getPlayer(fromUserId);
+        const p2 = await getPlayer(toUserId);
 
         if (!p1) return { error: '你還沒有創建角色！' };
         if (!p2) return { error: '對方還沒有創建角色！' };
@@ -236,7 +245,8 @@ module.exports = {
             if (p1.gold < amount) return { error: `你的金幣不足！(目前: ${p1.gold})` };
             p1.gold -= amount;
             p2.gold += amount;
-            await savePlayerData(data);
+            await savePlayer(fromUserId, p1);
+            await savePlayer(toUserId, p2);
             return { success: true, message: `成功給予對方 ${amount} 金幣！` };
         } else {
             if (!p1.inventory || !p1.inventory[itemName] || p1.inventory[itemName] < amount) {
@@ -248,13 +258,14 @@ module.exports = {
             if (!p2.inventory) p2.inventory = {};
             p2.inventory[itemName] = (p2.inventory[itemName] || 0) + amount;
             
-            await savePlayerData(data);
+            await savePlayer(fromUserId, p1);
+            await savePlayer(toUserId, p2);
             return { success: true, message: `成功給予對方 ${amount} 個 ${itemName}！` };
         }
     },
+    
     async forgeWeapon(userId) {
-        const data = await loadPlayerData();
-        const p = data[userId];
+        const p = await getPlayer(userId);
         if (!p) return { error: '請先創建角色！' };
         
         const cost = 100 + ((p.forgeLevel || 0) * 100);
@@ -263,12 +274,12 @@ module.exports = {
         p.gold -= cost;
         p.forgeLevel = (p.forgeLevel || 0) + 1;
         p.atk += 3;
-        await savePlayerData(data);
+        await savePlayer(userId, p);
         return { success: true, player: p, cost };
     },
+    
     async work(userId) {
-        const data = await loadPlayerData();
-        const p = data[userId];
+        const p = await getPlayer(userId);
         if (!p) return { error: '請先創建角色！' };
         const job = PROFESSIONS[p.job];
         if (!job) return { error: '找不到職業資料！' };
@@ -285,10 +296,6 @@ module.exports = {
         p.lastWork = now;
         
         let message = '';
-        let gain = '';
-        const rand = Math.random();
-        
-        // 根據職業決定產出
         const outputs = {
             '伐木工': '木材',
             '農夫': '小麥',
@@ -322,12 +329,12 @@ module.exports = {
             message = `你進行了 **${job.primaryAction}**，精神煥發，恢復了 30 點體力！`;
         }
 
-        await savePlayerData(data);
+        await savePlayer(userId, p);
         return { success: true, message, player: p };
     },
+    
     async buyItem(userId, itemId, type) {
-        const data = await loadPlayerData();
-        const p = data[userId];
+        const p = await getPlayer(userId);
         if (!p) return { error: '請先創建角色！' };
 
         let item;
@@ -348,12 +355,12 @@ module.exports = {
             p.inventory[item.name] = (p.inventory[item.name] || 0) + 1;
         }
 
-        await savePlayerData(data);
+        await savePlayer(userId, p);
         return { success: true, item, player: p };
     },
+    
     async sellItem(userId, itemName) {
-        const data = await loadPlayerData();
-        const p = data[userId];
+        const p = await getPlayer(userId);
         if (!p) return null;
 
         if (!p.inventory[itemName] || p.inventory[itemName] <= 0) return null;
@@ -363,7 +370,7 @@ module.exports = {
         if (p.inventory[itemName] === 0) delete p.inventory[itemName];
         p.gold += price;
 
-        await savePlayerData(data);
+        await savePlayer(userId, p);
         return price;
     }
 };

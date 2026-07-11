@@ -2178,7 +2178,7 @@ async function registerCommands() {
   }
 }
 
-client.once('clientReady', async () => {
+client.once('ready', async () => {
 
   await client.music.init();
   console.log('音樂系統初始化完成');
