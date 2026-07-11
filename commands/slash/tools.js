@@ -1,8 +1,8 @@
 const { SlashCommandBuilder, EmbedBuilder } = require('discord.js');
 
-// 🎯 白雲伺服器目標設定 (可在這裡隨時更改)
-const MC_SERVER_HOST = 'play.whitecloud.dpdns.org';
-const MC_SERVER_PORT = 30003;
+// 🎯 白雲伺服器目標設定 (優先自環境變數讀取，否則使用預設值)
+const MC_SERVER_HOST = process.env.MC_SERVER_HOST || 'play.whitecloud.dpdns.org';
+const MC_SERVER_PORT = parseInt(process.env.MC_SERVER_PORT, 10) || 30003;
 const MC_SERVER_FULL = `${MC_SERVER_HOST}:${MC_SERVER_PORT}`;
 
 // 建立一個帶有超時機制的請求函數 (用於認證伺服器)
