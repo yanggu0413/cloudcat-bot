@@ -1,6 +1,6 @@
 {
   "name": "cloudcat-bot",
-  "version": "1.0.0",
+  "version": "1.6.0",
   "description": "cloudcat",
   "main": "bot.js",
   "scripts": {
@@ -8,7 +8,7 @@
   },
   "dependencies": {
     "@discordjs/builders": "^1.14.1",
-    "@discordjs/opus": "^0.9.0",
+    "opusscript": "^0.0.8",
     "@discordjs/rest": "^2.6.1",
     "@discordjs/voice": "^0.17.0",
     "@google/genai": "^2.10.0",

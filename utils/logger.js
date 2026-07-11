@@ -17,4 +17,21 @@ async function sendLog(guild, type, embed) {
   }
 }
 
-module.exports = { sendLog };
+function logSystemEventToChannel(client, title, description, color = 0x3498DB) {
+  if (process.env.LOG_CHANNEL_ID && client.isReady()) {
+    const log = client.channels.cache.get(process.env.LOG_CHANNEL_ID);
+    if (log) {
+      const embed = new EmbedBuilder()
+        .setTitle(title)
+        .setDescription(description)
+        .setColor(color)
+        .setTimestamp();
+      log.send({ embeds: [embed] }).catch(()=>{});
+    }
+  }
+}
+
+module.exports = { 
+  sendLog,
+  logSystemEventToChannel
+};

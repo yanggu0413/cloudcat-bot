@@ -136,6 +136,16 @@ class JsonCollection {
     }
   }
 
+  async insertOne(doc) {
+    const data = await readJson(this.name);
+    const id = doc._id || (Date.now().toString() + Math.random().toString(36).substring(2, 6));
+    const toSave = { ...doc };
+    delete toSave._id;
+    data[id] = toSave;
+    await writeJson(this.name, data);
+    return { insertedId: id };
+  }
+
   find(query = {}) {
     return {
       sortParams: null,
